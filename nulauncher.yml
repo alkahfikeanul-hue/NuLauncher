@@ -1,0 +1,567 @@
+# NuLauncher: modifikasi tidak resmi dari Zalith Launcher (GPL-3.0)
+name: Build NuLauncher
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ubah menjadi NuLauncher
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          def ganti(file, lama, baru):
+              p = Path("ZalithLauncher") / file
+              s = p.read_text(encoding="utf-8")
+              assert lama in s, f"Teks tidak ditemukan di {file}: {lama}"
+              p.write_text(s.replace(lama, baru), encoding="utf-8")
+
+          main = "src/main/"
+          java = main + "java/com/movtery/zalithlauncher/"
+          res = main + "res/"
+
+          # Nama aplikasi
+          ganti("gradle.properties", "launcher_name=ZalithLauncher", "launcher_name=NuLauncher")
+          ganti("gradle.properties", "launcher_app_name=Zalith Launcher", "launcher_app_name=NuLauncher")
+
+          # ID aplikasi sendiri, agar bisa terpasang berdampingan dengan aslinya
+          ganti("build.gradle.kts", "applicationId = nameId", 'applicationId = "com.keanu.nulauncher"')
+          ganti("build.gradle.kts", '"$nameId.storage_provider"', '"com.keanu.nulauncher.storage_provider"')
+
+          # Matikan pembaruan otomatis ke rilis Zalith
+          ganti(java + "feature/update/UpdateUtils.kt", "isRelease && (force", "false && (force")
+
+          # Label modifikasi tidak resmi di layar pembuka
+          ganti(java + "ui/activity/SplashActivity.kt",
+                "binding.titleText.text = InfoDistributor.APP_NAME",
+                'binding.titleText.text = InfoDistributor.APP_NAME + "\\nModifikasi tidak resmi dari Zalith Launcher"')
+
+          # Ikon huruf N
+          Path("ZalithLauncher", res, "drawable/nu_logo.xml").write_text(
+              '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
+              '    android:width="108dp" android:height="108dp"\n'
+              '    android:viewportWidth="108" android:viewportHeight="108">\n'
+              '    <path android:fillColor="#38BDF8"\n'
+              '        android:pathData="M34,32h11l18,27V32h11v44H63L45,49v27H34z"/>\n'
+              '</vector>\n')
+          for nama in ("ic_launcher", "ic_launcher_round"):
+              f = res + f"mipmap-anydpi-v26/{nama}.xml"
+              ganti(f, "@mipmap/ic_launcher_foreground", "@drawable/nu_logo")
+              ganti(f, "@drawable/ic_launcher_background", "@android:color/black")
+
+          # Logo di halaman Tentang
+          ganti(res + "layout/fragment_about_info_page.xml", "@drawable/app_name_title", "@drawable/nu_logo")
+
+          # ===== Fitur rekam layar =====
+          pkg = Path("ZalithLauncher", java, "record")
+          pkg.mkdir(parents=True, exist_ok=True)
+
+          (pkg / "RecordActivity.kt").write_text(r'''package com.movtery.zalithlauncher.record
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.os.Bundle
+          import android.view.Window
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Spinner
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class RecordActivity : Activity() {
+              private val sizes = intArrayOf(480, 720, 1080)
+              private val rates = intArrayOf(30, 60)
+              private val qualities = intArrayOf(4, 8, 12, 20)
+              private lateinit var size: Spinner
+              private lateinit var fps: Spinner
+              private lateinit var quality: Spinner
+              private lateinit var mic: CheckBox
+
+              private val prefs by lazy { getSharedPreferences("nu_record", Context.MODE_PRIVATE) }
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+                  box.setPadding(pad, pad, pad, pad)
+
+                  fun label(text: String) {
+                      val view = TextView(this)
+                      view.text = text
+                      box.addView(view)
+                  }
+
+                  fun spinner(title: String, items: List<String>, key: String, def: Int): Spinner {
+                      label(title)
+                      val s = Spinner(this)
+                      s.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, items)
+                      s.setSelection(prefs.getInt(key, def).coerceIn(0, items.size - 1))
+                      box.addView(s)
+                      return s
+                  }
+
+                  label("Pengaturan rekam layar NuLauncher")
+                  size = spinner("Resolusi", sizes.map { "${it}p" }, "size", 1)
+                  fps = spinner("FPS", rates.map { "$it FPS" }, "fps", 0)
+                  quality = spinner("Kualitas (bitrate)", qualities.map { "$it Mbps" }, "quality", 1)
+                  val hemat = Button(this)
+                  hemat.text = "Preset hemat (480p, 30 FPS, 4 Mbps)"
+                  hemat.setOnClickListener {
+                      size.setSelection(0)
+                      fps.setSelection(0)
+                      quality.setSelection(0)
+                  }
+                  box.addView(hemat)
+                  mic = CheckBox(this)
+                  mic.text = "Rekam suara mikrofon"
+                  mic.isChecked = prefs.getBoolean("mic", false)
+                  box.addView(mic)
+
+                  val action = Button(this)
+                  action.text = if (RecordService.running) "Stop rekaman" else "Mulai rekam"
+                  action.setOnClickListener {
+                      save()
+                      if (RecordService.running) {
+                          startService(Intent(this, RecordService::class.java).setAction(RecordService.STOP))
+                          finish()
+                      } else if (mic.isChecked && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                          requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+                      } else {
+                          askCapture()
+                      }
+                  }
+                  box.addView(action)
+
+                  val close = Button(this)
+                  close.text = "Simpan pengaturan"
+                  close.setOnClickListener {
+                      save()
+                      finish()
+                  }
+                  box.addView(close)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(box)
+                  setContentView(scroll)
+              }
+
+              private fun save() {
+                  prefs.edit()
+                      .putInt("size", size.selectedItemPosition)
+                      .putInt("fps", fps.selectedItemPosition)
+                      .putInt("quality", quality.selectedItemPosition)
+                      .putBoolean("mic", mic.isChecked)
+                      .apply()
+              }
+
+              override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+                  super.onRequestPermissionsResult(code, permissions, results)
+                  if (results.isNotEmpty() && results[0] == PackageManager.PERMISSION_GRANTED) {
+                      askCapture()
+                  } else {
+                      Toast.makeText(this, "Izin mikrofon ditolak. Matikan opsi mikrofon atau beri izin.", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              private fun askCapture() {
+                  val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(manager.createScreenCaptureIntent(), 2)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != 2) return
+                  if (resultCode == RESULT_OK && data != null) {
+                      val intent = Intent(this, RecordService::class.java)
+                          .putExtra("code", resultCode)
+                          .putExtra("data", data)
+                          .putExtra("size", sizes[size.selectedItemPosition])
+                          .putExtra("fps", rates[fps.selectedItemPosition])
+                          .putExtra("mbps", qualities[quality.selectedItemPosition])
+                          .putExtra("mic", mic.isChecked)
+                      startForegroundService(intent)
+                  }
+                  finish()
+              }
+          }
+          ''', encoding="utf-8")
+
+          (pkg / "RecordService.kt").write_text(r'''package com.movtery.zalithlauncher.record
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.MediaRecorder
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.ParcelFileDescriptor
+          import android.provider.MediaStore
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
+          import android.widget.Toast
+          import java.io.File
+
+          class RecordService : Service() {
+              companion object {
+                  const val STOP = "com.keanu.nulauncher.STOP_RECORD"
+                  @Volatile
+                  var running = false
+              }
+
+              private var projection: MediaProjection? = null
+              private var display: VirtualDisplay? = null
+              private var recorder: MediaRecorder? = null
+              private var file: ParcelFileDescriptor? = null
+              private var uri: Uri? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent == null || intent.action == STOP) {
+                      finishRecording()
+                      return START_NOT_STICKY
+                  }
+                  if (running) return START_NOT_STICKY
+                  try {
+                      begin(intent)
+                  } catch (e: Exception) {
+                      toast("Gagal merekam: ${e.message}")
+                      finishRecording()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun begin(intent: Intent) {
+                  val mic = intent.getBooleanExtra("mic", false)
+                  showNotification(mic)
+
+                  val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  @Suppress("DEPRECATION")
+                  val data = intent.getParcelableExtra<Intent>("data") ?: error("Izin rekam kosong")
+                  val media = manager.getMediaProjection(intent.getIntExtra("code", 0), data) ?: error("Izin rekam ditolak")
+                  projection = media
+                  media.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          finishRecording()
+                      }
+                  }, Handler(Looper.getMainLooper()))
+
+                  val metrics = DisplayMetrics()
+                  @Suppress("DEPRECATION")
+                  (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
+                  val shortSide = minOf(metrics.widthPixels, metrics.heightPixels)
+                  val scale = minOf(1f, intent.getIntExtra("size", 720).toFloat() / shortSide)
+                  val width = (metrics.widthPixels * scale).toInt() / 16 * 16
+                  val height = (metrics.heightPixels * scale).toInt() / 16 * 16
+
+                  @Suppress("DEPRECATION")
+                  val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else MediaRecorder()
+                  recorder = r
+                  if (mic) r.setAudioSource(MediaRecorder.AudioSource.MIC)
+                  r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                  r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                  r.setOutputFile(openOutput().fileDescriptor)
+                  r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                  r.setVideoSize(width, height)
+                  r.setVideoFrameRate(intent.getIntExtra("fps", 30))
+                  r.setVideoEncodingBitRate(intent.getIntExtra("mbps", 8) * 1000000)
+                  if (mic) {
+                      r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                      r.setAudioEncodingBitRate(128000)
+                      r.setAudioSamplingRate(44100)
+                  }
+                  r.prepare()
+                  display = media.createVirtualDisplay(
+                      "NuLauncher", width, height, metrics.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null
+                  )
+                  r.start()
+                  running = true
+                  toast("Rekaman dimulai")
+              }
+
+              private fun openOutput(): ParcelFileDescriptor {
+                  val name = "NuLauncher_${System.currentTimeMillis()}.mp4"
+                  val pfd = if (Build.VERSION.SDK_INT >= 29) {
+                      val values = ContentValues()
+                      values.put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                      values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                      values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/NuLauncher")
+                      values.put(MediaStore.Video.Media.IS_PENDING, 1)
+                      val target = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                          ?: error("Tidak bisa membuat file video")
+                      uri = target
+                      contentResolver.openFileDescriptor(target, "rw") ?: error("Tidak bisa membuka file video")
+                  } else {
+                      val target = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), name)
+                      ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_READ_WRITE)
+                  }
+                  file = pfd
+                  return pfd
+              }
+
+              private fun showNotification(mic: Boolean) {
+                  val notifications = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  notifications.createNotificationChannel(
+                      NotificationChannel("nu_record", "Rekam layar", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val stop = PendingIntent.getService(
+                      this, 0, Intent(this, RecordService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val notification = Notification.Builder(this, "nu_record")
+                      .setSmallIcon(android.R.drawable.presence_video_online)
+                      .setContentTitle("NuLauncher sedang merekam")
+                      .setContentText("Ketuk untuk berhenti")
+                      .setContentIntent(stop)
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                      if (mic && Build.VERSION.SDK_INT >= 30) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                      startForeground(7071, notification, type)
+                  } else {
+                      startForeground(7071, notification)
+                  }
+              }
+
+              private fun finishRecording() {
+                  val wasRunning = running
+                  running = false
+                  var saved = wasRunning
+                  try {
+                      if (wasRunning) recorder?.stop()
+                  } catch (e: RuntimeException) {
+                      saved = false
+                  }
+                  recorder?.release()
+                  recorder = null
+                  display?.release()
+                  display = null
+                  val media = projection
+                  projection = null
+                  media?.stop()
+                  file?.close()
+                  file = null
+                  val target = uri
+                  uri = null
+                  if (target != null && Build.VERSION.SDK_INT >= 29) {
+                      if (saved) {
+                          val values = ContentValues()
+                          values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                          contentResolver.update(target, values, null, null)
+                      } else {
+                          contentResolver.delete(target, null, null)
+                      }
+                  }
+                  if (saved) toast("Video tersimpan")
+                  stopForeground(true)
+                  stopSelf()
+              }
+
+              override fun onDestroy() {
+                  if (running) finishRecording()
+                  super.onDestroy()
+              }
+
+              private fun toast(text: String) {
+                  Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+              }
+          }
+          ''', encoding="utf-8")
+
+          manifest = main + "AndroidManifest.xml"
+          ganti(manifest, "<application",
+                '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />\n'
+                '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />\n\n'
+                '    <application')
+          ganti(manifest, "</application>",
+                '    <activity\n'
+                '            android:name="com.movtery.zalithlauncher.record.RecordActivity"\n'
+                '            android:process=":record"\n'
+                '            android:exported="false"\n'
+                '            android:screenOrientation="sensorLandscape"\n'
+                '            android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|keyboard|navigation"\n'
+                '            android:theme="@android:style/Theme.DeviceDefault.Dialog" />\n'
+                '        <service\n'
+                '            android:name="com.movtery.zalithlauncher.record.RecordService"\n'
+                '            android:process=":record"\n'
+                '            android:exported="false"\n'
+                '            android:foregroundServiceType="mediaProjection|microphone" />\n'
+                '    </application>')
+
+          # Tombol di menu dalam game
+          menu = Path("ZalithLauncher", res, "layout/view_game_menu.xml")
+          s = menu.read_text(encoding="utf-8")
+          blok = re.search(r'[ \t]*<com\.movtery\.zalithlauncher\.ui\.view\.AnimTextView\s+android:id="@\+id/force_close".*?/>\n', s, re.S).group(0)
+          baru = blok.replace("@+id/force_close", "@+id/record_screen").replace("@string/option_force_close", "Rekam layar")
+          menu.write_text(s.replace(blok, blok + "\n" + baru), encoding="utf-8")
+
+          game = main + "java/net/kdt/pojavlaunch/MainActivity.java"
+          ganti(game, "this.binding.forceClose.setOnClickListener(this);",
+                "this.binding.forceClose.setOnClickListener(this);\n"
+                "            this.binding.recordScreen.setOnClickListener(this);")
+          ganti(game, "if (v == binding.forceClose) ZHTools.dialogForceClose(MainActivity.this);",
+                "if (v == binding.recordScreen) startActivity(new android.content.Intent(MainActivity.this, com.movtery.zalithlauncher.record.RecordActivity.class));\n"
+                "            else if (v == binding.forceClose) ZHTools.dialogForceClose(MainActivity.this);")
+
+          # Menu "cek pembaruan" di pengaturan launcher diganti menjadi "Rekam layar"
+          settings = java + "ui/fragment/settings/LauncherSettingsFragment.kt"
+          ganti(settings, "UpdateUtils.checkDownloadedPackage(context, force = true, ignore = false)",
+                "context.startActivity(android.content.Intent(context, com.movtery.zalithlauncher.record.RecordActivity::class.java))")
+          layout = Path("ZalithLauncher", res, "layout/settings_fragment_launcher.xml")
+          s = layout.read_text(encoding="utf-8")
+          awal = s.index('android:id="@+id/check_update_layout"')
+          akhir = s.index("</com.movtery.zalithlauncher.ui.layout.AnimRelativeLayout>", awal)
+          bagian = s[awal:akhir]
+          teks = re.findall(r'android:text="[^"]*"', bagian)
+          assert teks, "Judul menu tidak ditemukan"
+          bagian = bagian.replace(teks[0], 'android:text="Rekam layar"')
+          for t in teks[1:]:
+              bagian = bagian.replace(t, 'android:text="Atur resolusi, FPS, kualitas, dan mikrofon"')
+          layout.write_text(s[:awal] + bagian + s[akhir:], encoding="utf-8")
+
+          # ===== FPS Boost untuk HP lemah (GPU Mali) =====
+          ganti(game, "MCOptions.INSTANCE.setup(this, () -> minecraftVersion);",
+                "MCOptions.INSTANCE.setup(this, () -> minecraftVersion);\n"
+                "        if (AllSettings.getAcceptPreReleaseUpdates().getValue()) {\n"
+                "            com.movtery.zalithlauncher.setting.AllStaticSettings.scaleFactor =\n"
+                "                    Math.min(com.movtery.zalithlauncher.setting.AllStaticSettings.scaleFactor, 0.7f);\n"
+                '            String[][] opsi = {{"renderDistance", "4"}, {"simulationDistance", "5"},\n'
+                '                    {"graphicsMode", "0"}, {"fancyGraphics", "false"}, {"particles", "2"},\n'
+                '                    {"renderClouds", "false"}, {"entityShadows", "false"},\n'
+                '                    {"mipmapLevels", "0"}, {"enableVsync", "false"}, {"maxFps", "60"}};\n'
+                "            for (String[] o : opsi) MCOptions.INSTANCE.set(o[0], o[1]);\n"
+                "            MCOptions.INSTANCE.save();\n"
+                "        }")
+
+          # Saklar "pra-rilis" yang tidak terpakai diganti menjadi saklar FPS Boost
+          s = layout.read_text(encoding="utf-8")
+          awal = s.index('android:id="@+id/acceptPreReleaseUpdates_layout"')
+          akhir = s.index('android:id="@+id/acceptPreReleaseUpdates"', awal)
+          bagian = s[awal:akhir]
+          teks = re.findall(r'android:text="[^"]*"', bagian)
+          assert len(teks) == 2, "Teks saklar tidak cocok"
+          bagian = bagian.replace(teks[0], 'android:text="FPS Boost Mali"')
+          bagian = bagian.replace(teks[1], 'android:text="Resolusi maks. 70% dan grafik diturunkan tiap game dibuka"')
+          layout.write_text(s[:awal] + bagian + s[akhir:], encoding="utf-8")
+
+          # ===== Layar utama sederhana =====
+          import xml.etree.ElementTree as ET
+          A = "{http://schemas.android.com/apk/res/android}"
+          C = "{http://schemas.android.com/apk/res-auto}"
+          ET.register_namespace("android", A[1:-1])
+          ET.register_namespace("app", C[1:-1])
+          ET.register_namespace("tools", "http://schemas.android.com/tools")
+          resdir = Path("ZalithLauncher", res)
+
+          (resdir / "drawable/nu_bg.xml").write_text(
+              '<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+              '<solid android:color="#0E0E0E"/><stroke android:width="1dp" android:color="#7DC4F5"/></shape>')
+          (resdir / "drawable/nu_btn.xml").write_text(
+              '<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+              '<solid android:color="#4A4A4A"/><stroke android:width="2dp" android:color="#111111"/></shape>')
+
+          p = resdir / "layout/fragment_launcher.xml"
+          tree = ET.parse(p)
+          root = tree.getroot()
+          peta = {e.get(A + "id", "").split("/")[-1]: e for e in root.iter()}
+
+          def atur(e, **nilai):
+              for k, v in nilai.items():
+                  ns, nama = (C, k[4:]) if k.startswith("app_") else (A, k)
+                  if v is None:
+                      e.attrib.pop(ns + nama, None)
+                  else:
+                      e.set(ns + nama, v)
+
+          atur(root, background="@drawable/nu_bg")
+          atur(peta["launcher_menu"], layout_width="220dp", translationZ="8dp",
+               app_layout_constraintEnd_toStartOf=None, app_layout_constraintEnd_toEndOf="parent",
+               app_layout_constraintHorizontal_bias="1.0", app_layout_constraintHorizontal_weight=None)
+          atur(peta["launcher_menu"][0], id="@+id/nu_side", visibility="gone", background="#F2161616")
+          atur(peta["play_layout"], app_layout_constraintStart_toEndOf=None,
+               app_layout_constraintStart_toStartOf="parent", app_layout_constraintHorizontal_weight=None)
+          atur(peta["shadowView"], visibility="invisible")
+          atur(peta["play_main_layout"], background="@android:color/transparent")
+
+          atur(peta["version"], layout_width="@dimen/_160sdp", background="@drawable/nu_btn",
+               app_layout_constraintStart_toEndOf=None, app_layout_constraintHorizontal_bias="0.5",
+               app_layout_constraintEnd_toStartOf=None, app_layout_constraintEnd_toEndOf="parent")
+          atur(peta["manager_profile_button"], app_layout_constraintEnd_toEndOf=None,
+               app_layout_constraintStart_toEndOf="@id/version")
+          atur(peta["play_button"], layout_width="@dimen/_160sdp", background="@drawable/nu_btn", textColor="#FFFFFF")
+
+          kotak = peta["play_buttons_layout"]
+          judul = ET.Element("TextView")
+          atur(judul, layout_width="wrap_content", layout_height="wrap_content", text="NuLauncher",
+               textSize="64sp", textStyle="bold", textColor="#1A7DC4F5",
+               shadowColor="#33FFFFFF", shadowDx="1", shadowDy="1", shadowRadius="1",
+               app_layout_constraintTop_toTopOf="parent", app_layout_constraintBottom_toBottomOf="parent",
+               app_layout_constraintStart_toStartOf="parent", app_layout_constraintEnd_toEndOf="parent")
+          kotak.insert(0, judul)
+          for ident, teks, sisi in (("nu_mod", "Mod", "Start"), ("nu_more", "Lainnya", "End")):
+              b = ET.SubElement(kotak, "Button")
+              atur(b, id="@+id/" + ident, layout_width="@dimen/_80sdp", layout_height="wrap_content",
+                   layout_margin="@dimen/_10sdp", text=teks, textAllCaps="false", textColor="#FFFFFF",
+                   background="@drawable/nu_btn", app_layout_constraintBottom_toBottomOf="parent")
+              b.set(C + f"layout_constraint{sisi}_to{sisi}Of", "parent")
+          tree.write(p, encoding="utf-8", xml_declaration=True)
+
+          ganti(main + "java/net/kdt/pojavlaunch/fragments/MainMenuFragment.java",
+                "binding.playButton.setOnClickListener(",
+                "binding.nuMod.setOnClickListener(v -> ZHTools.swapFragmentWithAnim(this,\n"
+                "                com.movtery.zalithlauncher.ui.fragment.DownloadFragment.class,\n"
+                "                com.movtery.zalithlauncher.ui.fragment.DownloadFragment.TAG, null));\n"
+                "        binding.nuMore.setOnClickListener(v -> binding.nuSide.setVisibility(\n"
+                "                binding.nuSide.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));\n\n"
+                "        binding.playButton.setOnClickListener(")
+          PY
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build komponen Java
+        run: |
+          chmod +x gradlew
+          mkdir -p out
+          ./gradlew jre_lwjgl3glfw:build --no-daemon
+
+      - name: Build APK arm64
+        run: ./gradlew ZalithLauncher:assembleDebug -Darch=arm64 --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NuLauncher-arm64
+          path: ZalithLauncher/build/outputs/apk/debug/*.apk
